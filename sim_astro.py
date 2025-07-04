@@ -9,6 +9,14 @@ from poliastro.twobody import Orbit
 import numpy as np
 import pandas as pd
 from datetime import timedelta, datetime
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "--data_path", type=str, default="data/", help="The path to the data folder"
+)
+args = parser.parse_args()
+DATA_PATH = args.data_path + "/astro_data/"
 
 
 def string_to_col(s):
@@ -97,4 +105,8 @@ def generate_data(start=2000, end=2024):
 
     df = pd.DataFrame(data, columns=cols)
 
-    df.to_csv("astro_data.csv", index=False)
+    df.to_csv(DATA_PATH + "/astro_data.csv", index=False)
+
+
+if __name__ == "__main__":
+    generate_data()

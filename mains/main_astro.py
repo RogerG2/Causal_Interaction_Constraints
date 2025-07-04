@@ -26,9 +26,14 @@ random.seed(seed)
 
 rep_N = 100
 # 0. Params and funcs -------------------------------------------------------------
-DATA_PATH = "/Users/rogerprosrius/projects/data/astro_data/"
-# DATA_PATH = "/home/serverci/remote/rogue-wave-discovery/data/"
+import argparse
 
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "--data_path", type=str, default="data/", help="The path to the data folder"
+)
+args = parser.parse_args()
+DATA_PATH = args.data_path + "/astro_data/"
 metrics_dict = {}
 
 

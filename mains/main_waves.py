@@ -34,13 +34,16 @@ random.seed(seed)
 DATA_PATH = "/Users/rogerprosrius/projects/rogue-wave-discovery-main/data/"
 # DATA_PATH = "/home/serverci/remote/rogue-wave-discovery/data/"
 
-# parser = argparse.ArgumentParser()
-# parser.add_argument("--FG", type=str)
-# args = parser.parse_args()
-# FG = args.FG
+parser = argparse.ArgumentParser()
+parser.add_argument("--FG", type=str)
+parser.add_argument(
+    "--data_path", type=str, default="data/", help="The path to the data folder"
+)
+args = parser.parse_args()
+FG = args.FG
 
 # FG = "DAG_ICM"
-FG = "UNCONSTRAINED"
+# FG = "UNCONSTRAINED"
 
 subset_execution = False
 # subset_execution = True
@@ -186,17 +189,30 @@ score_CI_nn = 0
 score_CI_m2 = 0
 
 for subset, (sub_x, sub_y) in sub_xy.items():
-    sub_train_X = []
-    sub_train_Y = []
+    # sub_train_X = []
+    # sub_train_Y = []
+    # for sub, (x, y) in sub_xy.items():
+    #     if sub != subset:
+    #         sub_train_X.append(x)
+    #         sub_train_Y.append(y)
+
+    # sub_train_X = np.concatenate(sub_train_X, axis=0)
+    # sub_train_Y = np.concatenate(sub_train_Y)
+    # sub_X_train, sub_X_val, sub_Y_train, sub_Y_val = train_test_split(
+    #     sub_train_X, sub_train_Y, test_size=0.4, random_state=42
+    # )
+
+    sub_test_X = []
+    sub_test_Y = []
     for sub, (x, y) in sub_xy.items():
         if sub != subset:
-            sub_train_X.append(x)
-            sub_train_Y.append(y)
+            sub_test_X.append(x)
+            sub_test_Y.append(y)
 
-    sub_train_X = np.concatenate(sub_train_X, axis=0)
-    sub_train_Y = np.concatenate(sub_train_Y)
+    sub_test_X = np.concatenate(sub_test_X, axis=0)
+    sub_test_Y = np.concatenate(sub_test_Y)
     sub_X_train, sub_X_val, sub_Y_train, sub_Y_val = train_test_split(
-        sub_train_X, sub_train_Y, test_size=0.4, random_state=42
+        sub_x, sub_y, test_size=0.2, random_state=42
     )
 
     print(f"4-2 subset: {subset}")
@@ -209,7 +225,7 @@ for subset, (sub_x, sub_y) in sub_xy.items():
         params=params,
     )
     mg.train()
-    pred_subset = mg.predict(sub_x)
+    pred_subset = mg.predict(sub_test_X)
 
     # m2
     if run_m2:
@@ -223,12 +239,12 @@ for subset, (sub_x, sub_y) in sub_xy.items():
         )
         ########
         mg2.train()
-        pred_subset_m2 = mg2.predict(sub_x)
+        pred_subset_m2 = mg2.predict(sub_test_X)
 
-        score_CI_m2 += score(pred_subset_m2, sub_y)
+        score_CI_m2 += score(pred_subset_m2, sub_test_Y)
 
     # Predict Causal invariance
-    score_CI_nn += score(pred_subset, sub_y)
+    score_CI_nn += score(pred_subset, sub_test_Y)
 
 
 metrics_dict["score_CI_nn"] = score_CI_nn / len(sub_xy)
@@ -271,16 +287,17 @@ with open(f"metrics_dict_{FG}.pickle", "wb") as handle:
 from utils import print_metrics
 import pickle
 
-FG = "E18"
-with open(f"metrics_dict_{FG}.pickle", "rb") as handle:
-    b = pickle.load(handle)
 
-print(FG)
-print_metrics(b)
+def print_metric_dict(FG):
+
+    with open(f"metrics_dict_{FG}.pickle", "rb") as handle:
+        b = pickle.load(handle)
+
+    print(FG)
+    print_metrics(b)
 
 
-FG = "DAG_ICM"
-with open(f"metrics_dict_{FG}.pickle", "rb") as handle:
-    b = pickle.load(handle)
-print(FG)
-print_metrics(b)
+print_metric_dict("E18")
+print_metric_dict("DAG_ICM")
+print_metric_dict("UNCONSTRAINED")
+print_metric_dict("UNCONSTRAINED_DAG_ICM")

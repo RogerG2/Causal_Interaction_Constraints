@@ -18,14 +18,18 @@ np.random.seed(seed)
 random.seed(seed)
 
 # 0. Params and funcs -------------------------------------------------------------
-DATA_PATH = "/Users/rogerprosrius/projects/data/idealista/"
-# DATA_PATH = "/home/serverci/remote/rogue-wave-discovery/data/"
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "--data_path", type=str, default="data/", help="The path to the data folder"
+)
+args = parser.parse_args()
+DATA_PATH = args.data_path + "/idealista/"
 
 metrics_dict = {}
 run_rf = False
-# run_rf = True
-# rep_N = 1000
-rep_N = 50
+rep_N = 500
 
 
 def load_clean_idealista_data(city):
@@ -397,5 +401,5 @@ sd_df = pd.DataFrame(sd_array, columns=df_list[0].columns, index=df_list[0].inde
 # sd_df.iloc[[0, 1, 3, 2, 4]]
 
 
-mean_df.iloc[[0, 1, 3, 2, 4]].round(3)
-(2 * sd_df.iloc[[0, 1, 3, 2, 4]]).round(3)
+print(mean_df.iloc[[0, 1, 3, 2, 4]].round(3))
+print((2 * sd_df.iloc[[0, 1, 3, 2, 4]]).round(3))
