@@ -9,5 +9,7 @@ Data for examples 1, 2, 3 and planet orbits dataset is generated.
 Data for real estate pricing experiments and rogue waves must be downloaded (See manuscript for reference and source). 
 
 RUN:
+
 cd mains
+
 bash main.sh
