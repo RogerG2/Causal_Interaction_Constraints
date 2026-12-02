@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from datetime import timedelta, datetime
 import argparse
+import os
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -105,6 +106,7 @@ def generate_data(start=2000, end=2024):
 
     df = pd.DataFrame(data, columns=cols)
 
+    os.makedirs(DATA_PATH, exist_ok=True)
     df.to_csv(DATA_PATH + "/astro_data.csv", index=False)
 
 

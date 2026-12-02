@@ -1,162 +1,101 @@
+"""Example 3 (Table 4): a variable shared by a stable and an unstable mechanism.
+
+DGP (training):  A, B, C ~ N(0,1);  Y = 3A + 2C + 3AB + 3BC + N(0,1)
+Intervention:    the A x B coefficient changes: Y = 3A + 2C + beta_int*AB + 3BC + N(0,2),
+                 beta_int ~ N(-3,1) drawn once per repetition.
+(numpy's normal(loc, scale) -> second argument is the standard deviation)
+
+Models (all gradient-boosted XGBoost, default hyperparameters, 100 rounds):
+- Unconstrained:            A, B, C
+- Interaction Constraints:  A, B, C with interaction_constraints [[A], [B, C]]
+- Stable Features:          C only
+
+Repetition r uses seed --seed + r, shared by all models (paired design). With
+--tag, per-repetition results go to results/ex3/<tag>.csv (long format).
+"""
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LinearRegression
-from sklearn.tree import DecisionTreeRegressor
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import mean_squared_error
-
 import xgboost
+from sklearn.metrics import mean_squared_error
+from sklearn.model_selection import train_test_split
 
-# Set random seed for reproducibility
-np.random.seed(42)
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from experiment_utils import save_reps, summary_table, paired_table  # noqa: E402
 
-# Generate A and B
-# n_rep = 200
-n_rep = 100
-xgb_rf_params = {
-            "colsample_bynode": 0.8,
-            "learning_rate": 0.8,
-            "max_depth": 10,
-            "num_parallel_tree": 20,
-            "subsample": 0.8,
-        }
-n_estimators = 1
+parser = argparse.ArgumentParser()
+parser.add_argument("--n_reps", type=int, default=100)
+parser.add_argument("--seed", type=int, default=42)
+parser.add_argument("--beta_int_mean", type=float, default=-3.0)
+parser.add_argument("--n_rounds", type=int, default=100, help="boosting rounds")
+parser.add_argument("--tag", type=str, default=None, help="results file name")
+args = parser.parse_args()
 
-def run():
-    n_samples = 500
-    # Generate data
-    A = np.random.normal(0, 1, n_samples)
-    B = np.random.normal(0, 1, n_samples)
-    C = np.random.normal(0, 1, n_samples)
-    Y = (
-        3 * A
-        + 2 * C
-        + 3 * A * B
-        + 3 * B * C
-        + np.random.normal(0, 1, n_samples)
-    )
+N_SAMPLES = 500
+N_INT = N_SAMPLES // 5
+XGB_PARAMS = {}  # XGBoost defaults (as in the housing experiment)
+N_ROUNDS = args.n_rounds
 
-    # Intervention
-    n_int = int(n_samples / 5)
+MODELS = {
+    "Unconstrained": (["A", "B", "C"], None),
+    "Interaction Constraints": (["A", "B", "C"], [["A"], ["B", "C"]]),
+    "Stable Features": (["C"], None),
+}
 
-    A_i = np.random.normal(0, 1, n_int)
-    B_i = np.random.normal(0, 1, n_int)
-    C_i = np.random.normal(0, 1, n_int)
-    # random_param = np.random.normal(-3, 1, 1)
-    random_param = np.random.normal(0, 1, 1)
-    # random_param = -3
-    Y_i = (
-        3 * A_i
-        # + 2 * B_i
-        + 2 * C_i
-        + random_param * A_i * B_i
-        + 3 * B_i * C_i
-        + np.random.normal(0, 2, n_int)
-    )
-    # Create a DataFrame
-    data = pd.DataFrame({"A": A, "B": B, "C": C, "Y": Y})
-    data_i = pd.DataFrame({"A": A_i, "B": B_i, "C": C_i, "Y": Y_i})
-    # data.plot.scatter("Y", "B")
-    # data_i.plot.scatter("Y", "B")
 
-    # Prepare features and target
-    X = data[["A", "B", "C"]]
-    y = data["Y"]
-    X_i = data_i[["A", "B", "C"]]
-    y_i = data_i["Y"]
+def generate(rng, n, beta_int=None):
+    A, B, C = rng.normal(0, 1, n), rng.normal(0, 1, n), rng.normal(0, 1, n)
+    if beta_int is None:
+        Y = 3 * A + 2 * C + 3 * A * B + 3 * B * C + rng.normal(0, 1, n)
+    else:
+        Y = 3 * A + 2 * C + beta_int * A * B + 3 * B * C + rng.normal(0, 2, n)
+    return pd.DataFrame({"A": A, "B": B, "C": C}), Y
 
-    X_tree = ["A", "B", "C"]
-    X_tree_NI = ["A", "B", "C"]
-    X_tree_caus = ["C"]
 
-    # Split the data into training and testing sets
+def fit_predict(feats, constraints, X_train, y_train, X_eval_list, seed):
+    params = dict(XGB_PARAMS, seed=seed)
+    if constraints is not None:
+        params["interaction_constraints"] = constraints
+    t0 = time.perf_counter()
+    model = xgboost.train(params, xgboost.DMatrix(X_train[feats], label=y_train),
+                          num_boost_round=N_ROUNDS)
+    fit_time = time.perf_counter() - t0
+    return [model.predict(xgboost.DMatrix(X[feats])) for X in X_eval_list], fit_time
+
+
+records = []
+for rep in range(args.n_reps):
+    seed = args.seed + rep
+    rng = np.random.default_rng(seed)
+    X, y = generate(rng, N_SAMPLES)
+    beta_int = rng.normal(args.beta_int_mean, 1)
+    X_i, y_i = generate(rng, N_INT, beta_int=beta_int)
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42
+        X, y, test_size=0.2, random_state=seed
     )
+    for name, (feats, constraints) in MODELS.items():
+        (p_test, p_int), fit_time = fit_predict(
+            feats, constraints, X_train, y_train, [X_test, X_i], seed
+        )
+        base = dict(rep=rep, seed=seed, model=name, beta_int=beta_int)
+        records += [
+            dict(base, split="test", metric="MSE", value=mean_squared_error(y_test, p_test)),
+            dict(base, split="intervention", metric="MSE", value=mean_squared_error(y_i, p_int)),
+            dict(base, split="train", metric="fit_time_s", value=fit_time),
+        ]
 
-    # Decision tree model
-    dmatrix = xgboost.DMatrix(X_train[X_tree], label=y_train)
-    tree_model = xgboost.train(
-                xgb_rf_params, dmatrix, num_boost_round=int(n_estimators)
-    )
-    y_pred_tree = tree_model.predict(xgboost.DMatrix(X_test[X_tree]))
-    y_pred_tree_i = tree_model.predict(xgboost.DMatrix(X_i[X_tree]))
+df = pd.DataFrame.from_records(records)
+if args.tag:
+    save_reps(records, "ex3", args.tag)
 
-    # Decision tree model
-    xgb_rf_params["interaction_constraints"] = [["A"], ["B", "C"]]
-    dmatrix = xgboost.DMatrix(X_train[X_tree_NI], label=y_train)
-    tree_model = xgboost.train(
-                xgb_rf_params, dmatrix, num_boost_round=int(n_estimators)
-    )
-    y_pred_tree_ni = tree_model.predict(xgboost.DMatrix(X_test[X_tree_NI]))
-    y_pred_tree_ni_i = tree_model.predict(xgboost.DMatrix(X_i[X_tree_NI]))
-    del xgb_rf_params['interaction_constraints']
-
-    # Decision tree model
-    dmatrix = xgboost.DMatrix(X_train[X_tree_caus], label=y_train)
-    tree_model = xgboost.train(
-                xgb_rf_params, dmatrix, num_boost_round=int(n_estimators)
-    )
-    y_pred_tree_caus = tree_model.predict(xgboost.DMatrix(X_test[X_tree_caus]))
-    y_pred_tree_caus_i = tree_model.predict(xgboost.DMatrix(X_i[X_tree_caus]))
-
-    # Calculate mean squared error
-    mse_tree = mean_squared_error(y_test, y_pred_tree)
-    mse_tree_ni = mean_squared_error(y_test, y_pred_tree_ni)
-    mse_tree_caus = mean_squared_error(y_test, y_pred_tree_caus)
-
-    # Calculate mean squared error
-    mse_tree_i = mean_squared_error(y_i, y_pred_tree_i)
-    mse_tree_ni_i = mean_squared_error(y_i, y_pred_tree_ni_i)
-    mse_tree_caus_i = mean_squared_error(y_i, y_pred_tree_caus_i)
-
-    return (
-        mse_tree,
-        mse_tree_ni,
-        mse_tree_i,
-        mse_tree_ni_i,
-        mse_tree_caus,
-        mse_tree_caus_i,
-    )
-
-
-mse_t = []
-mse_tni = []
-mse_t_i = []
-mse_tni_i = []
-mse_t_caus = []
-mse_t_caus_i = []
-for i in range(n_rep):
-    print(i)
-    (
-        mse_tree,
-        mse_tree_ni,
-        mse_tree_i,
-        mse_tree_ni_i,
-        mse_tree_caus,
-        mse_tree_caus_i,
-    ) = run()
-    mse_t.append(mse_tree)
-    mse_tni.append(mse_tree_ni)
-    mse_t_i.append(mse_tree_i)
-    mse_tni_i.append(mse_tree_ni_i)
-    mse_t_caus.append(mse_tree_caus)
-    mse_t_caus_i.append(mse_tree_caus_i)
-
-
-print("--------- TEST ACC ---------")
-print(f"Decision Tree Model MSE: {np.mean(mse_t):.3f} (sd: {np.std(mse_t):.3f})")
-print(f"Decision Tree NI Model MSE: {np.mean(mse_tni):.3f} (sd: {np.std(mse_tni):.3f})")
-print(
-    f"Decision Tree Causal Model MSE: {np.mean(mse_t_caus):.3f} (sd: {np.std(mse_t_caus):.3f})"
-)
-
-print("--------- INTERVENTION ACC ---------")
-print(f"Decision Tree Model MSE: {np.mean(mse_t_i):.3f} (sd: {np.std(mse_t_i):.3f})")
-print(
-    f"Decision Tree NI Model MSE: {np.mean(mse_tni_i):.3f} (sd: {np.std(mse_tni_i):.3f})"
-)
-print(
-    f"Decision Tree Causal Model MSE: {np.mean(mse_t_caus_i):.3f} (sd: {np.std(mse_t_caus_i):.3f})"
-)
+pd.set_option("display.width", 200)
+print(summary_table(df, metric="MSE").round(3).to_string(index=False))
+print("\nPaired intervention MSE vs Unconstrained (diff = model - Unconstrained):")
+print(paired_table(df, "intervention", "Unconstrained",
+                   ["Interaction Constraints", "Stable Features"],
+                   metric="MSE").round(4).to_string(index=False))

@@ -1,3 +1,18 @@
+"""Rogue-wave experiment (Table 8).
+
+Usage: python main_waves.py --FG {E18,DAG_ICM,UNCONSTRAINED,UNCONSTRAINED_DAG_ICM}
+       --seed S [--subset_execution] [--data_path ...]
+
+--seed sets numpy, random and torch (network initialisation) and the train/val
+split inside each environment subset; the outer train/val split and the test
+stations stay fixed (udf.train_test_split uses a fixed RANDOM_SEED). The paper
+reports seeds 0, 1, 2. Results go to results/waves/<tag>_<FG>_seed<S>.csv (long
+format) and .pickle.
+
+Data: the *-agg.parquet files of the rogue-wave dataset (default: data/rogue_waves/
+in the repository root).
+"""
+
 import pandas as pd
 
 import numpy as np
@@ -11,8 +26,9 @@ from sklearn.preprocessing import RobustScaler
 from sklearn.model_selection import train_test_split
 
 import sys
+from pathlib import Path
 
-sys.path.append("..")
+sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 import utils_roguewaves.constants as uc
 import utils_roguewaves.data_functions as udf
@@ -27,28 +43,54 @@ from utils_roguewaves.symbolic_regression import (
     preprocess_symreg,
 )
 
-seed = 0
-np.random.seed(seed)
-random.seed(seed)
+from experiment_utils import RESULTS_DIR, save_reps
+
 # 0. Params and funcs -------------------------------------------------------------
-DATA_PATH = "/Users/rogerprosrius/projects/rogue-wave-discovery-main/data/"
-# DATA_PATH = "/home/serverci/remote/rogue-wave-discovery/data/"
+DEFAULT_DATA_PATH = str(Path(__file__).resolve().parents[1] / "data" / "rogue_waves")
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--FG", type=str)
-parser.add_argument(
-    "--data_path", type=str, default="data/", help="The path to the data folder"
-)
+parser.add_argument("--FG", type=str, required=True, choices=list(FEATURE_GROUPS))
+parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--tag", type=str, default="paper",
+                    help="prefix of the output files")
+parser.add_argument("--data_path", type=str, default=DEFAULT_DATA_PATH,
+                    help="folder with the *-agg.parquet files")
+parser.add_argument("--subset_execution", action="store_true",
+                    help="smoke test: 10%% of the data and 3 environment subsets")
 args = parser.parse_args()
 FG = args.FG
-
-# FG = "DAG_ICM"
-# FG = "UNCONSTRAINED"
-
-subset_execution = False
-# subset_execution = True
-# run_m2 = True
+DATA_PATH = args.data_path
+seed = args.seed
+subset_execution = args.subset_execution
 run_m2 = False
+
+np.random.seed(seed)
+random.seed(seed)
+torch.manual_seed(seed)
+
+
+
+def predict_chunked(trainer, X, chunk=200_000):
+    """Same output as maskNNTrainer.predict, but in chunks and without autograd.
+
+    maskNNTrainer.predict runs the whole array in one forward pass with
+    gradient tracking on, which runs out of memory on the full waves data (up
+    to ~13M rows). The network has no dropout or batch norm, so chunking does
+    not change the predictions.
+    """
+    trainer.model.eval()
+    X = np.asarray(X, dtype=np.float32)
+    out = []
+    with torch.no_grad():
+        for i in range(0, len(X), chunk):
+            out.append(trainer.model(torch.from_numpy(X[i:i + chunk])).numpy())
+    return np.concatenate(out, axis=0)
+
+
+tag = f"{args.tag}_{FG}_seed{seed}" + ("_subset" if subset_execution else "")
+OUT_DIR = RESULTS_DIR / "waves"
+if (OUT_DIR / f"{tag}.csv").exists():
+    raise FileExistsError(f"{OUT_DIR / tag}.csv exists; choose another seed")
 # FG = "DAG_ICM"
 # FG = "E18"
 
@@ -57,7 +99,7 @@ MODEL_FEATURE_GROUPS = FEATURE_GROUPS[FG]
 MODEL_FEATURES = set()
 for grp in MODEL_FEATURE_GROUPS:
     MODEL_FEATURES |= set(grp)
-MODEL_FEATURES = list(MODEL_FEATURES)
+MODEL_FEATURES = sorted(MODEL_FEATURES)  # fixed order, so runs are reproducible
 feature_group_idx = [
     [MODEL_FEATURES.index(feat) for feat in grp] for grp in MODEL_FEATURE_GROUPS
 ]
@@ -108,6 +150,11 @@ print(
     )
 )
 sub_xy = udf.generate_subsets(df_train, MODEL_FEATURES)
+# the DataFrames are no longer needed once the arrays exist; free them (memory)
+del df_all, df_train, df_val
+import gc  # noqa: E402
+
+gc.collect()
 for subset, (sub_x, sub_y) in sub_xy.items():
     sub_x_pre = preprocess.transform(sub_x)
     sub_xy[subset] = (
@@ -145,8 +192,8 @@ model = maskNNTrainer(
 )
 model.train()
 
-pred_train = model.predict(x_train)
-pred_val = model.predict(x_val)
+pred_train = predict_chunked(model, x_train)
+pred_val = predict_chunked(model, x_val)
 
 metrics_dict["score_nn_train"] = score(pred_train, y_train)
 metrics_dict["score_nn_val"] = score(pred_val, y_val)
@@ -176,14 +223,14 @@ if run_m2:
     ##########################################
     m2.train()
 
-    pred_train = m2.predict(x_train)
-    pred_val = m2.predict(x_val)
+    pred_train = predict_chunked(m2, x_train)
+    pred_val = predict_chunked(m2, x_val)
 
     metrics_dict["score_m2_train"] = score(pred_train, y_train)
     metrics_dict["score_m2_val"] = score(pred_val, y_val)
 
 
-# 4-2. Groups Nostre -----------------------------------------------------------
+# 4-2. Our groups --------------------------------------------------------------
 params["epochs"] = 100
 score_CI_nn = 0
 score_CI_m2 = 0
@@ -212,7 +259,7 @@ for subset, (sub_x, sub_y) in sub_xy.items():
     sub_test_X = np.concatenate(sub_test_X, axis=0)
     sub_test_Y = np.concatenate(sub_test_Y)
     sub_X_train, sub_X_val, sub_Y_train, sub_Y_val = train_test_split(
-        sub_x, sub_y, test_size=0.2, random_state=42
+        sub_x, sub_y, test_size=0.2, random_state=seed
     )
 
     print(f"4-2 subset: {subset}")
@@ -225,7 +272,7 @@ for subset, (sub_x, sub_y) in sub_xy.items():
         params=params,
     )
     mg.train()
-    pred_subset = mg.predict(sub_test_X)
+    pred_subset = predict_chunked(mg, sub_test_X)
 
     # m2
     if run_m2:
@@ -239,7 +286,7 @@ for subset, (sub_x, sub_y) in sub_xy.items():
         )
         ########
         mg2.train()
-        pred_subset_m2 = mg2.predict(sub_test_X)
+        pred_subset_m2 = predict_chunked(mg2, sub_test_X)
 
         score_CI_m2 += score(pred_subset_m2, sub_test_Y)
 
@@ -270,34 +317,24 @@ y_test = y_test.values
 
 x_test = preprocess.transform(x_test.values)
 
-pred_test = model.predict(x_test)
+pred_test = predict_chunked(model, x_test)
 metrics_dict["score_nn_test"] = score(pred_test, y_test)
 if run_m2:
-    pred_test_m2 = m2.predict(x_test)
+    pred_test_m2 = predict_chunked(m2, x_test)
     metrics_dict["score_m2_test"] = score(pred_test_m2, y_test)
 print(FG)
 print_metrics(metrics_dict)
-a = metrics_dict
-with open(f"metrics_dict_{FG}.pickle", "wb") as handle:
-    pickle.dump(a, handle, protocol=pickle.HIGHEST_PROTOCOL)
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+with open(OUT_DIR / f"{tag}.pickle", "wb") as handle:
+    pickle.dump(metrics_dict, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
-# 9.  Final results ------------------------------------------------------------
-# ### Reporting
-
-from utils import print_metrics
-import pickle
-
-
-def print_metric_dict(FG):
-
-    with open(f"metrics_dict_{FG}.pickle", "rb") as handle:
-        b = pickle.load(handle)
-
-    print(FG)
-    print_metrics(b)
-
-
-print_metric_dict("E18")
-print_metric_dict("DAG_ICM")
-print_metric_dict("UNCONSTRAINED")
-print_metric_dict("UNCONSTRAINED_DAG_ICM")
+# long format; metric = L-score (utils.score). "CI" = mean over environment
+# subsets of the score of a model trained on one subset and evaluated on the rest
+SPLITS = {"score_nn_train": "train", "score_nn_val": "val",
+          "score_CI_nn": "CI", "score_nn_test": "test"}
+records = [
+    dict(rep=seed, seed=seed, model=FG, split=SPLITS[k], metric="Lscore",
+         value=float(v))
+    for k, v in metrics_dict.items() if k in SPLITS
+]
+save_reps(records, "waves", tag)

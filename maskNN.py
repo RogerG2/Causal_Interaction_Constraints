@@ -1,3 +1,5 @@
+import copy
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -220,6 +222,7 @@ class maskNNTrainer:
     def train(self):
         self.model.train()
         self.best_val_loss = float("inf")
+        best_state = copy.deepcopy(self.model.state_dict())
         loss_counter = 0
         for epoch in range(1, self.num_epochs + 1):
             losses = []
@@ -257,7 +260,8 @@ class maskNNTrainer:
             # Save best model
             val_loss = self.val_losses[-1]
             if val_loss < self.best_val_loss:
-                torch.save(self.model.state_dict(), "best_model.pth")
+                # keep the best weights in memory (no file in the cwd)
+                best_state = copy.deepcopy(self.model.state_dict())
                 self.best_val_loss = val_loss
 
             # Early stopping
@@ -276,7 +280,7 @@ class maskNNTrainer:
                     f"Epoch {epoch}, Train Loss: {self.train_losses[-1]}, , Val Loss: {self.val_losses[-1]}"
                 )
 
-        self.model.load_state_dict(torch.load("best_model.pth"))
+        self.model.load_state_dict(best_state)
 
     def predict(self, test_X):
         self.model.eval()

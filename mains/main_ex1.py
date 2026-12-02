@@ -1,164 +1,101 @@
+"""Example 1 (Table 1): spurious A x B interaction.
+
+DGP (training):      A ~ N(0,1);  Y = 3A + N(0,1);  B = 2Y + N(0,1)
+Intervention:        B's mechanism changes: B = beta_int * Y + N(0,1),
+                     beta_int ~ N(0,2) drawn once per repetition.
+                     P(Y|A) is unchanged, so the A-only model is the stable one.
+(numpy's normal(loc, scale) -> second argument is the standard deviation)
+
+Models (all gradient-boosted XGBoost, default hyperparameters, 100 rounds):
+- Unconstrained:            features A, B
+- Interaction Constraints:  features A, B, interaction_constraints [[A], [B]]
+- Stable Features:          feature A only
+
+Repetition r uses seed --seed + r, shared by all models (paired design). With
+--tag, per-repetition results go to results/ex1/<tag>.csv (long format).
+"""
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LinearRegression
-from sklearn.tree import DecisionTreeRegressor
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
-from sklearn.model_selection import train_test_split
+import xgboost
 from sklearn.metrics import mean_squared_error
+from sklearn.model_selection import train_test_split
 
-# Set random seed for reproducibility
-np.random.seed(42)
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from experiment_utils import save_reps, summary_table, paired_table  # noqa: E402
 
-# Generate A and B
-n_rep = 200
+parser = argparse.ArgumentParser()
+parser.add_argument("--n_reps", type=int, default=200)
+parser.add_argument("--seed", type=int, default=42)
+parser.add_argument("--n_rounds", type=int, default=100, help="boosting rounds")
+parser.add_argument("--tag", type=str, default=None, help="results file name")
+args = parser.parse_args()
 
+N_SAMPLES = 500
+N_INT = N_SAMPLES // 5
+B_NOISE_SD = 1.0
+XGB_PARAMS = {}  # XGBoost defaults (as in the housing experiment)
+N_ROUNDS = args.n_rounds
 
-def run():
-    n_samples = 500
-    # Generate data
-    A = np.random.normal(0, 1, n_samples)
-    Y = 3 * A + np.random.normal(0, 1, n_samples)
-    B = Y * 2 + np.random.normal(0, 4, n_samples)
-
-    # Intervention
-    n_int = int(n_samples / 5)
-
-    A_i = np.random.normal(0, 1, n_int)
-    # beta = -2
-    beta = np.random.normal(0, 2, 1)
-    Y_i = beta * A_i + np.random.normal(0, 1, n_int)
-    B_i = Y_i * 2 + np.random.normal(0, 4, n_int)
-
-    data = pd.DataFrame({"A": A, "B": B, "Y": Y})
-    data_i = pd.DataFrame({"A": A_i, "B": B_i, "Y": Y_i})
+MODELS = {
+    "Unconstrained": (["A", "B"], None),
+    "Interaction Constraints": (["A", "B"], [["A"], ["B"]]),
+    "Stable Features": (["A"], None),
+}
 
 
-    # Create interaction term
-    data["A_B_interaction"] = data["A"] * data["B"]
-    data_i["A_B_interaction"] = data["A"] * data["B"]
+def generate(rng, n, beta_int=None):
+    A = rng.normal(0, 1, n)
+    Y = 3 * A + rng.normal(0, 1, n)
+    beta_B = 2 if beta_int is None else beta_int
+    B = beta_B * Y + rng.normal(0, B_NOISE_SD, n)
+    return pd.DataFrame({"A": A, "B": B}), Y
 
-    # Prepare features and target
-    X = data[["A", "B", "A_B_interaction"]]
-    y = data["Y"]
-    X_i = data_i[["A", "B", "A_B_interaction"]]
-    y_i = data_i["Y"]
 
-    X_lm = ["A", "B", "A_B_interaction"]
-    X_lm_nointeract = ["A", "B"]
-    X_tree = ["A", "B"]
-    X_tree_caus = ["B"]
+def fit_predict(feats, constraints, X_train, y_train, X_eval_list, seed):
+    params = dict(XGB_PARAMS, seed=seed)
+    if constraints is not None:
+        params["interaction_constraints"] = constraints
+    t0 = time.perf_counter()
+    model = xgboost.train(params, xgboost.DMatrix(X_train[feats], label=y_train),
+                          num_boost_round=N_ROUNDS)
+    fit_time = time.perf_counter() - t0
+    return [model.predict(xgboost.DMatrix(X[feats])) for X in X_eval_list], fit_time
 
-    # Split the data into training and testing sets
+
+records = []
+for rep in range(args.n_reps):
+    seed = args.seed + rep
+    rng = np.random.default_rng(seed)
+    X, y = generate(rng, N_SAMPLES)
+    beta_int = rng.normal(0, 2)
+    X_i, y_i = generate(rng, N_INT, beta_int=beta_int)
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42
+        X, y, test_size=0.2, random_state=seed
     )
+    for name, (feats, constraints) in MODELS.items():
+        (p_test, p_int), fit_time = fit_predict(
+            feats, constraints, X_train, y_train, [X_test, X_i], seed
+        )
+        base = dict(rep=rep, seed=seed, model=name, beta_int=beta_int)
+        records += [
+            dict(base, split="test", metric="MSE", value=mean_squared_error(y_test, p_test)),
+            dict(base, split="intervention", metric="MSE", value=mean_squared_error(y_i, p_int)),
+            dict(base, split="train", metric="fit_time_s", value=fit_time),
+        ]
 
-    # Non-regularized linear model
-    linear_model = LinearRegression()
-    linear_model.fit(X_train[X_lm], y_train)
-    y_pred_linear = linear_model.predict(X_test[X_lm])
-    y_pred_linear_i = linear_model.predict(X_i[X_lm])
+df = pd.DataFrame.from_records(records)
+if args.tag:
+    save_reps(records, "ex1", args.tag)
 
-    # Non-regularized linear model no interact
-    linear_model = LinearRegression()
-    linear_model.fit(X_train[X_lm_nointeract], y_train)
-    y_pred_linear_ni = linear_model.predict(X_test[X_lm_nointeract])
-    y_pred_linear_ni_i = linear_model.predict(X_i[X_lm_nointeract])
-
-    # Decision tree model
-    tree_model = RandomForestRegressor(random_state=42, n_estimators=10)
-    # tree_model = DecisionTreeRegressor(random_state=42)
-    tree_model.fit(X_train[X_tree], y_train)
-    y_pred_tree = tree_model.predict(X_test[X_tree])
-    y_pred_tree_i = tree_model.predict(X_i[X_tree])
-
-    # Decision tree model
-    tree_model = RandomForestRegressor(random_state=42, n_estimators=10, max_features=1)
-    tree_model.fit(X_train[X_tree], y_train)
-    y_pred_tree_ni = tree_model.predict(X_test[X_tree])
-    y_pred_tree_ni_i = tree_model.predict(X_i[X_tree])
-
-    # Decision tree model
-    tree_model = RandomForestRegressor(random_state=42, n_estimators=10, max_features=2)
-    tree_model.fit(X_train[X_tree_caus], y_train)
-    y_pred_tree_caus = tree_model.predict(X_test[X_tree_caus])
-    y_pred_tree_caus_i = tree_model.predict(X_i[X_tree_caus])
-
-    # Calculate mean squared error
-    mse_linear = mean_squared_error(y_test, y_pred_linear)
-    mse_linear_ni = mean_squared_error(y_test, y_pred_linear_ni)
-    mse_tree = mean_squared_error(y_test, y_pred_tree)
-    mse_tree_ni = mean_squared_error(y_test, y_pred_tree_ni)
-    mse_tree_caus = mean_squared_error(y_test, y_pred_tree_caus)
-
-    # Calculate mean squared error
-    mse_linear_i = mean_squared_error(y_i, y_pred_linear_i)
-    mse_linear_ni_i = mean_squared_error(y_i, y_pred_linear_ni_i)
-    mse_tree_i = mean_squared_error(y_i, y_pred_tree_i)
-    mse_tree_ni_i = mean_squared_error(y_i, y_pred_tree_ni_i)
-    mse_tree_caus_i = mean_squared_error(y_i, y_pred_tree_caus_i)
-
-    return (
-        mse_linear,
-        mse_linear_ni,
-        mse_tree,
-        mse_tree_ni,
-        mse_linear_i,
-        mse_linear_ni_i,
-        mse_tree_i,
-        mse_tree_ni_i,
-        mse_tree_caus,
-        mse_tree_caus_i,
-    )
-
-
-mse_l = []
-mse_t = []
-mse_lni = []
-mse_tni = []
-mse_l_i = []
-mse_t_i = []
-mse_lni_i = []
-mse_tni_i = []
-mse_t_caus = []
-mse_t_caus_i = []
-for i in range(n_rep):
-    (
-        mse_linear,
-        mse_linear_ni,
-        mse_tree,
-        mse_tree_ni,
-        mse_linear_i,
-        mse_linear_ni_i,
-        mse_tree_i,
-        mse_tree_ni_i,
-        mse_tree_caus,
-        mse_tree_caus_i,
-    ) = run()
-    mse_l.append(mse_linear)
-    mse_lni.append(mse_linear_ni)
-    mse_t.append(mse_tree)
-    mse_tni.append(mse_tree_ni)
-    mse_l_i.append(mse_linear_i)
-    mse_lni_i.append(mse_linear_ni_i)
-    mse_t_i.append(mse_tree_i)
-    mse_tni_i.append(mse_tree_ni_i)
-    mse_t_caus.append(mse_tree_caus)
-    mse_t_caus_i.append(mse_tree_caus_i)
-
-
-print("--------- TEST ACC ---------")
-print(f"Decision Tree Model MSE: {np.mean(mse_t):.3f} (sd: {np.std(mse_t):.3f})")
-print(f"Decision Tree NI Model MSE: {np.mean(mse_tni):.3f} (sd: {np.std(mse_tni):.3f})")
-print(
-    f"Decision Tree Causal Model MSE: {np.mean(mse_t_caus):.3f} (sd: {np.std(mse_t_caus):.3f})"
-)
-
-print("--------- INTERVENTION ACC ---------")
-print(f"Decision Tree Model MSE: {np.mean(mse_t_i):.3f} (sd: {np.std(mse_t_i):.3f})")
-print(
-    f"Decision Tree NI Model MSE: {np.mean(mse_tni_i):.3f} (sd: {np.std(mse_tni_i):.3f})"
-)
-print(
-    f"Decision Tree Causal Model MSE: {np.mean(mse_t_caus_i):.3f} (sd: {np.std(mse_t_caus_i):.3f})"
-)
+pd.set_option("display.width", 200)
+print(summary_table(df, metric="MSE").round(3).to_string(index=False))
+print("\nPaired intervention MSE vs Unconstrained (diff = model - Unconstrained):")
+print(paired_table(df, "intervention", "Unconstrained",
+                   ["Interaction Constraints", "Stable Features"],
+                   metric="MSE").round(4).to_string(index=False))

@@ -5,7 +5,6 @@ import random
 import sys
 
 sys.path.append("..")
-sys.path.append("/Users/rogerprosrius/projects/phd_CI/src/hypothesis_3/anon_clean/")
 
 
 import matplotlib.pyplot as plt
